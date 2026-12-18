@@ -1,5 +1,7 @@
-# rebuild 1
+# CSC 126 Final Project (YOLOv8 + Midterm OpenCV fallback)
 opencv-contrib-python-headless==4.10.0.84
 numpy<2
 flask>=3.0
 gunicorn>=22.0
+ultralytics>=8.3.0
+pyyaml>=6.0

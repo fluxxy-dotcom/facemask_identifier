@@ -1,14 +1,18 @@
 """
 Flask web interface for the Face Mask Compliance Checker.
-
-  Browser (HTML + CSS + JavaScript)  <--HTTP-->  Flask (this file)  -->  OpenCV (maskcore.py)
+Extended for CSC 126 Final Project (Option 1): supports BOTH the midterm
+OpenCV pipeline (Haar + 68-pt LBF + YCrCb skin segmentation) AND a custom-trained
+YOLOv8 model (`models/best.pt`).
 
 Routes
   GET  /                 the web page
   GET  /video_feed       live MJPEG stream of the annotated webcam (shown in an <img>)
   POST /api/camera       {"action": "start" | "stop"}  - turn the Python webcam on/off
+  GET  /api/mode         JSON: active/available detector engines and YOLOv8 status
   GET  /api/stats        JSON: running, fps, people, masked, compliance, banner
-  POST /api/analyze      upload a photo (form field "image") -> annotated photo + results
+  POST /api/analyze      upload a photo (form field "image", optional "engine")
+  POST /api/detect       browser webcam frame (form field "image", "sid", optional "engine")
+  POST /api/frame        legacy annotated JPEG response
   GET  /api/snapshot     download the current annotated frame as a JPEG
 
 Run:  python app.py   then open  http://127.0.0.1:5000
@@ -23,15 +27,29 @@ import numpy as np
 from flask import Flask, Response, jsonify, render_template, request
 
 import facekit as fk
-import maskcore as mask          # the OpenCV mask-checking logic (unchanged)
+import maskcore as mask          # the midterm OpenCV mask-checking logic (unchanged)
+from yolo_detector import YoloMaskDetector
 
 app = Flask(__name__)
 CASCADE, FACEMARK = fk.load_detectors()
-DETECT_LOCK = threading.Lock()   # detectors are shared between request threads
+DETECT_LOCK = threading.Lock()   # OpenCV detectors are shared between request threads
+
+YOLO = YoloMaskDetector()        # loads models/best.pt if present
+YOLO_LOCK = threading.Lock()
+
+
+def resolve_engine(requested=None):
+    """Pick 'yolo' or 'opencv'. Falls back to 'opencv' if best.pt isn't ready."""
+    req = (requested or "").strip().lower()
+    if req == "yolo" and YOLO.ready:
+        return "yolo"
+    if req == "opencv":
+        return "opencv"
+    return "yolo" if YOLO.ready else "opencv"
 
 
 # ----------------------------------------------------------------------------
-# Pipeline view: small thumbnails of each processing step
+# Pipeline view: small thumbnails of each processing step (OpenCV mode)
 # ----------------------------------------------------------------------------
 def thumb(img, width=160):
     if img.ndim == 2:
@@ -67,7 +85,7 @@ def build_stages(frame, states):
 
 
 # ----------------------------------------------------------------------------
-# Core: run the whole mask pipeline on ONE frame (draws on the frame)
+# Core: OpenCV midterm pipeline on ONE frame (draws on the frame)
 # ----------------------------------------------------------------------------
 def analyse(frame, tracker, idx):
     """Return a list of {"id", "status"} for the people currently visible."""
@@ -134,7 +152,16 @@ class Camera:
                 break
             frame = cv2.flip(frame, 1)
             idx += 1
-            people = analyse(frame, tracker, idx)
+            if YOLO.ready:
+                with YOLO_LOCK:
+                    boxes, people, infer_ms = YOLO.detect(frame)
+                for b in boxes:
+                    col = mask.STATUS_COLOR.get(b["status"], mask.YELLOW)
+                    lbl = f"{b['status']} {b['confidence']:.0%}"
+                    fk.draw_label(frame, tuple(b["box"]), lbl, col)
+                fk.put_text(frame, f"YOLOv8 infer: {infer_ms:.1f}ms", (10, 28))
+            else:
+                people = analyse(frame, tracker, idx)
             now = time.time()
             fps, prev = 1.0 / max(now - prev, 1e-6), now
             self.fps = 0.8 * self.fps + 0.2 * fps
@@ -164,6 +191,16 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/api/mode")
+def api_mode():
+    return jsonify(
+        ok=True,
+        default_engine=resolve_engine(),
+        yolo=YOLO.info(),
+        engines=["yolo", "opencv"] if YOLO.ready else ["opencv"],
+    )
+
+
 @app.route("/video_feed")
 def video_feed():
     return Response(mjpeg_stream(), mimetype="multipart/x-mixed-replace; boundary=frame")
@@ -185,13 +222,14 @@ def api_camera():
 @app.route("/api/stats")
 def api_stats():
     data = summarise(camera.people)
-    data.update(running=camera.running, fps=round(camera.fps, 1), error=camera.error)
+    data.update(running=camera.running, fps=round(camera.fps, 1), error=camera.error,
+                engine=resolve_engine())
     return jsonify(data)
 
 
 @app.route("/api/analyze", methods=["POST"])
 def api_analyze():
-    """Photo upload: same pipeline as the live camera, returns the clean photo + boxes."""
+    """Photo upload: runs YOLOv8 (if available & selected) or midterm OpenCV pipeline."""
     file = request.files.get("image")
     if file is None:
         return jsonify(ok=False, error="No image uploaded"), 400
@@ -201,15 +239,29 @@ def api_analyze():
     h, w = img.shape[:2]
     if w > 960:
         img = cv2.resize(img, (960, round(h * 960 / w)))
-    tracker = fk.Tracker(mask.PersonState)
-    boxes, stable = [], []
-    for i in range(mask.SMOOTH_FRAMES):          # repeat so the majority vote has history
-        boxes, stable, _ = analyse_boxes(img.copy(), tracker, i)
+
+    engine = resolve_engine(request.form.get("engine"))
+    infer_ms = None
+    stages = None
+
+    if engine == "yolo":
+        with YOLO_LOCK:
+            boxes, stable, infer_ms = YOLO.detect(img)
+    else:
+        tracker = fk.Tracker(mask.PersonState)
+        boxes, stable = [], []
+        for i in range(mask.SMOOTH_FRAMES):          # repeat so the majority vote has history
+            boxes, stable, _ = analyse_boxes(img.copy(), tracker, i)
+        stages = build_stages(img, tracker.states)
+
     _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
     data = summarise(stable)
-    data.update(ok=True, boxes=boxes, w=img.shape[1], h=img.shape[0],
-                image="data:image/jpeg;base64," + base64.b64encode(buf).decode(),
-                stages=build_stages(img, tracker.states))
+    data.update(ok=True, engine=engine, boxes=boxes, w=img.shape[1], h=img.shape[0],
+                image="data:image/jpeg;base64," + base64.b64encode(buf).decode())
+    if infer_ms is not None:
+        data["infer_ms"] = infer_ms
+    if stages is not None:
+        data["stages"] = stages
     return jsonify(data)
 
 
@@ -288,11 +340,21 @@ def api_detect():
     img = cv2.imdecode(np.frombuffer(file.read(), np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return jsonify(ok=False, error="Bad frame"), 400
+
+    engine = resolve_engine(request.form.get("engine"))
+    if engine == "yolo":
+        with YOLO_LOCK:
+            boxes, stable, infer_ms = YOLO.detect(img)
+        data = summarise(stable)
+        data.update(ok=True, engine="yolo", infer_ms=infer_ms,
+                    boxes=boxes, w=img.shape[1], h=img.shape[0])
+        return jsonify(data)
+
     sess = get_session(sid)
     want = request.form.get("stages") == "1"
     boxes, stable, stages = analyse_boxes(img, sess["tracker"], sess["idx"], want)
     data = summarise(stable)
-    data.update(ok=True, boxes=boxes, w=img.shape[1], h=img.shape[0])
+    data.update(ok=True, engine="opencv", boxes=boxes, w=img.shape[1], h=img.shape[0])
     if stages:
         data["stages"] = stages
     return jsonify(data)

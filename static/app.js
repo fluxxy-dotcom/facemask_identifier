@@ -1,15 +1,39 @@
 // Front-end logic. The camera runs in the BROWSER and is shown live at full speed.
-// Small frames are sent to the Python server, which returns only face boxes + statuses;
-// the browser draws the ID and status tags on a transparent canvas over the video.
+// Small frames are sent to the Python server, which runs either YOLOv8 (best.pt)
+// or the midterm OpenCV pipeline, and returns boxes + statuses + confidence scores.
 const $ = id => document.getElementById(id);
 const COLORS = {"MASK ON":"#1fa755","NO MASK":"#ef4444","MASK BELOW NOSE":"#f59e0b",
                 "MASK ON CHIN":"#f59e0b","CHECK MASK":"#d4a017"};
 const DARK_TEXT = new Set(["#f59e0b", "#d4a017"]);
 const SID = Math.random().toString(36).slice(2) + Date.now().toString(36);
-const SEND_W = 320, OVERLAY_W = 800, IN_FLIGHT = 2;
+const SEND_W = 480, OVERLAY_W = 800, IN_FLIGHT = 2;
 const WARN_ICON = '<svg viewBox="0 0 24 24" width="34" height="34"><path fill="#fff" d="M12 2 1 21h22L12 2Zm1 14h-2v-2h2v2Zm0-4h-2V8h2v4Z"/></svg>';
 const OK_ICON = '<svg viewBox="0 0 24 24" width="34" height="34"><path fill="#fff" d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm-2 15-5-5 1.4-1.4L10 14.2l7.6-7.6L19 8Z"/></svg>';
-let stream = null, running = false, mode = null, boxes = [], frameW = SEND_W, frameH = 240;
+let stream = null, running = false, mode = null, boxes = [], frameW = SEND_W, frameH = 360;
+let activeEngine = "opencv";
+
+async function initMode() {
+  try {
+    const r = await fetch("/api/mode");
+    const d = await r.json();
+    const sel = $("engineSelect");
+    const note = $("engineNote");
+    if (d.yolo && d.yolo.ready) {
+      activeEngine = "yolo";
+      sel.value = "yolo";
+      note.textContent = `YOLOv8 ready (${d.yolo.weights}) \u00b7 conf \u2265 ${Math.round(d.yolo.conf * 100)}%`;
+    } else {
+      activeEngine = "opencv";
+      sel.value = "opencv";
+      sel.querySelector('option[value="yolo"]').disabled = true;
+      note.textContent = "models/best.pt not found \u2014 using Midterm OpenCV mode. Train with train_and_infer_yolov8.py to enable YOLOv8.";
+    }
+    sel.onchange = () => { activeEngine = sel.value; };
+  } catch (e) {
+    $("engineNote").textContent = "Using default detector.";
+  }
+}
+initMode();
 
 function showView(live) {
   $("home").hidden = live;
@@ -28,7 +52,12 @@ function render(d) {                         // banner + stats box
   $("count").textContent = d.faces;
   $("masked").textContent = d.masked;
   $("attn").textContent = d.faces - d.masked;
-  $("meta").textContent = `${d.compliance}% compliance` + (d.fps !== undefined ? ` \u00b7 ${d.fps} updates/sec` : "");
+  const parts = [`${d.compliance}% compliance`];
+  if (d.engine) parts.push(d.engine === "yolo" ? "YOLOv8" : "OpenCV");
+  if (d.infer_ms !== undefined) parts.push(`${d.infer_ms} ms infer`);
+  if (d.fps !== undefined) parts.push(`${d.fps} updates/sec`);
+  $("meta").textContent = parts.join(" \u00b7 ");
+  $("pipeline").hidden = (d.engine === "yolo");
 }
 
 function renderStages(st) {                  // "Image Operations / Image Segmentation" panels
@@ -46,7 +75,7 @@ async function post(url, body) {
 }
 
 function toBlob(canvas) {
-  return new Promise(res => canvas.toBlob(res, "image/jpeg", 0.6));
+  return new Promise(res => canvas.toBlob(res, "image/jpeg", 0.65));
 }
 
 function tag(ctx, text, x, y, fill, h = 30) {   // filled label with white/dark text
@@ -68,8 +97,11 @@ function drawOverlay() {                     // boxes are in the (mirrored) sent
     const col = COLORS[b.status] || "#64748b";
     ctx.strokeStyle = col; ctx.strokeRect(x, y, w, h);
     tag(ctx, `ID ${b.id}`, x - 2, Math.max(y - 30, 0), col);
-    const sw = ctx.measureText(b.status).width + 18;
-    tag(ctx, b.status, Math.min(Math.max(x + w / 2 - sw / 2, 0), ov.width - sw),
+    const label = b.confidence !== undefined
+      ? `${b.status} ${(b.confidence * 100).toFixed(0)}%`
+      : b.status;
+    const sw = ctx.measureText(label).width + 18;
+    tag(ctx, label, Math.min(Math.max(x + w / 2 - sw / 2, 0), ov.width - sw),
         Math.min(y + h - 2, ov.height - 30), col);
   }
 }
@@ -80,15 +112,17 @@ async function worker(offsetMs) {            // several workers overlap network 
   const video = $("cam"), canvas = $("grab"), ctx = canvas.getContext("2d");
   await new Promise(r => setTimeout(r, offsetMs));
   while (running) {
-    const w = SEND_W, h = Math.round(w * video.videoHeight / video.videoWidth) || 240;
-    canvas.width = w; canvas.height = h;
-    ctx.save(); ctx.translate(w, 0); ctx.scale(-1, 1);       // mirrored, like the video on screen
-    ctx.drawImage(video, 0, 0, w, h); ctx.restore();
+    const sendW = activeEngine === "yolo" ? SEND_W : 320;
+    const h = Math.round(sendW * video.videoHeight / video.videoWidth) || 240;
+    canvas.width = sendW; canvas.height = h;
+    ctx.save(); ctx.translate(sendW, 0); ctx.scale(-1, 1);       // mirrored, like the video on screen
+    ctx.drawImage(video, 0, 0, sendW, h); ctx.restore();
     try {
       const form = new FormData();
       form.append("image", await toBlob(canvas), "frame.jpg");
       form.append("sid", SID);
-      if (performance.now() - lastStages > 1000) {            // pipeline thumbnails once a second
+      form.append("engine", activeEngine);
+      if (activeEngine === "opencv" && performance.now() - lastStages > 1000) {
         form.append("stages", "1"); lastStages = performance.now();
       }
       const res = await post("/api/detect", {method: "POST", body: form});
@@ -161,7 +195,9 @@ $("file").onchange = async e => {
   const file = e.target.files[0];
   if (!file) return;
   $("msg").style.color = "var(--muted)"; $("msg").textContent = "Analysing photo...";
-  const form = new FormData(); form.append("image", file);
+  const form = new FormData();
+  form.append("image", file);
+  form.append("engine", activeEngine);
   const res = await post("/api/analyze", {method: "POST", body: form});
   e.target.value = "";
   if (!res.ok) { $("msg").style.color = "var(--bad)"; $("msg").textContent = res.error; return; }

@@ -5,6 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Real-Time Face Mask Compliance Checker</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <style>
+    .engine-bar {
+      display: inline-flex; align-items: center; gap: 10px;
+      margin: 12px 0 6px; padding: 8px 14px;
+      background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 10px;
+      font-size: 0.92rem; color: #334155;
+    }
+    .engine-bar select {
+      font: inherit; padding: 4px 8px; border-radius: 6px;
+      border: 1px solid #cbd5e1; background: #fff; color: #0f172a;
+    }
+    .engine-note {
+      font-size: 0.82rem; color: #64748b; margin: 4px 0 12px;
+    }
+  </style>
 </head>
 <body>
   <!-- shared icons -->
@@ -22,7 +37,7 @@
       <svg class="logo"><use href="#mask"/></svg>
       <div>
         <h1>Real-Time Face Mask Compliance Checker</h1>
-        <p>Caraga State University &bull; College of Computing and Information Sciences</p>
+        <p>Caraga State University &bull; CSC 126 Final Project (YOLOv8 + OpenCV)</p>
       </div>
     </header>
 
@@ -31,6 +46,16 @@
       <p class="lead">Check if face masks are worn properly</p>
       <svg class="hero"><use href="#mask"/></svg>
       <h2 class="cta">Try our Face Mask Checker!</h2>
+
+      <div class="engine-bar">
+        <label for="engineSelect"><strong>Detector:</strong></label>
+        <select id="engineSelect">
+          <option value="yolo">YOLOv8 (Final Project)</option>
+          <option value="opencv">OpenCV Landmarks (Midterm)</option>
+        </select>
+      </div>
+      <p id="engineNote" class="engine-note">Checking model availability...</p>
+
       <button id="btnStart" class="outline big">
         <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M9 3 7.2 5H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3.2L15 3H9Zm3 5.5A4.5 4.5 0 1 1 7.5 13 4.5 4.5 0 0 1 12 8.5Zm0 2A2.5 2.5 0 1 0 14.5 13 2.5 2.5 0 0 0 12 10.5Z"/></svg>
         Open Camera
@@ -45,8 +70,9 @@
         <span class="info-i">i</span>
         <div>
           <h3>About this checker</h3>
-          <p>This web application checks whether people are wearing face masks properly.
-             It detects faces and determines if the nose and mouth are covered.</p>
+          <p>Extended from the CSC 126 midterm OpenCV pipeline to support a custom-trained
+             <strong>YOLOv8</strong> object detector (<code>models/best.pt</code>), reporting
+             bounding boxes, confidence scores, and inference speed in real time.</p>
         </div>
       </div>
     </section>
@@ -83,9 +109,9 @@
 
       <div id="pipeline">
         <h3>Image processing pipeline</h3>
-        <p class="muted">Each frame is prepared with image operations, then skin colour is segmented around
-           the nose, mouth and chin (located with 68 facial landmarks). The status is a majority vote
-           over the last 9 frames.</p>
+        <p class="muted">In OpenCV mode, each frame is prepared with image operations, then skin colour is
+           segmented around the nose, mouth and chin (68 facial landmarks). In YOLOv8 mode, bounding boxes
+           and confidence scores come directly from <code>models/best.pt</code>.</p>
         <h4>a. Image Operations</h4>
         <div id="ops" class="steps"><p class="muted">Waiting for the first frame...</p></div>
         <h4>b. Image Segmentation</h4>
